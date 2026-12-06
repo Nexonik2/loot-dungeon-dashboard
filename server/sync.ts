@@ -67,9 +67,11 @@ interface RawPoolEvent {
 
 export interface SyncSummary {
   runId: number;
+  skipped?: boolean;
   durationMs: number;
   snapshotCaptured: boolean;
   beastsSynced: number;
+  beastsUpserted: number;
   stakedCount: number;
   vaultCount: number;
   statusChanges: number;
@@ -77,28 +79,116 @@ export interface SyncSummary {
   activePools: number;
 }
 
+export type ClaimSyncRunResult =
+  | { claimed: true; runId: number }
+  | { claimed: false; activeRunId: number; startedAt: string };
+
 const REQUEST_TIMEOUT_MS = 20_000;
+const FETCH_MAX_RETRIES = 3;
+const FETCH_RETRY_BASE_MS = 1_000;
 const PAGE_LIMIT = 100;
 const MAX_PAGES = 400;
-const BATCH_SIZE = 250;
+const BATCH_SIZE = 500;
+const SYNC_LOCK_KEY = 18107570;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
+function parseRetryAfterMs(header: string | null): number | null {
+  if (!header) return null;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(seconds * 1_000, 10_000);
+  }
+  const dateMs = Date.parse(header);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(Math.max(0, dateMs - Date.now()), 10_000);
+  }
+  return null;
+}
+
+function stableJson(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  let parsed = value;
+  if (typeof value === 'string') {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return value;
+    }
+  }
+  const canonicalize = (node: unknown): unknown => {
+    if (Array.isArray(node)) return node.map(canonicalize);
+    if (node && typeof node === 'object') {
+      const sorted: Record<string, unknown> = {};
+      for (const key of Object.keys(node as Record<string, unknown>).sort()) {
+        sorted[key] = canonicalize((node as Record<string, unknown>)[key]);
+      }
+      return sorted;
+    }
+    return node;
+  };
+  return JSON.stringify(canonicalize(parsed));
+}
 
 async function fetchJson<T>(url: string): Promise<T> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let lastError: unknown;
 
-  try {
-    const res = await fetch(url, {
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw new Error(`HTTP ${res.status} for ${url}: ${body.slice(0, 200)}`);
+  for (let attempt = 0; attempt <= FETCH_MAX_RETRIES; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    try {
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        const err = new Error(`HTTP ${res.status} for ${url}: ${body.slice(0, 200)}`);
+
+        if (attempt < FETCH_MAX_RETRIES && isRetryableStatus(res.status)) {
+          const retryAfter = parseRetryAfterMs(res.headers.get('retry-after'));
+          const delayMs =
+            retryAfter ??
+            FETCH_RETRY_BASE_MS * 2 ** attempt + Math.floor(Math.random() * 300);
+          console.warn(
+            `[sync] retrying (${attempt + 1}/${FETCH_MAX_RETRIES}) after HTTP ${res.status} in ${delayMs}ms: ${url}`,
+          );
+          lastError = err;
+          await sleep(delayMs);
+          continue;
+        }
+        throw err;
+      }
+
+      return (await res.json()) as T;
+    } catch (err) {
+      lastError = err;
+      const isHttpNonRetryable =
+        err instanceof Error && /^HTTP 4\d\d /.test(err.message) && !/^HTTP (408|425|429) /.test(err.message);
+      if (attempt < FETCH_MAX_RETRIES && !isHttpNonRetryable) {
+        const delayMs = FETCH_RETRY_BASE_MS * 2 ** attempt + Math.floor(Math.random() * 300);
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[sync] retrying (${attempt + 1}/${FETCH_MAX_RETRIES}) in ${delayMs}ms for ${url}: ${reason}`,
+        );
+        await sleep(delayMs);
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeout);
     }
-    return (await res.json()) as T;
-  } finally {
-    clearTimeout(timeout);
   }
+
+  throw lastError instanceof Error ? lastError : new Error(`Failed to fetch ${url}`);
 }
 
 async function fetchAllBeastPages(extraParams: Record<string, string> = {}): Promise<RawBeast[]> {
@@ -210,7 +300,28 @@ async function syncPoolEvents(): Promise<{ upserted: number; activePools: number
   const pairsParam = activePools.map((p) => p.address).join(',');
   const url = `${API_ENDPOINTS.collectablesBase}/pools/history?pairs=${pairsParam}`;
 
-  const raw = await fetchJson<Record<string, unknown>>(url);
+  const [raw, existingRows] = await Promise.all([
+    fetchJson<Record<string, unknown>>(url),
+    sql`
+      SELECT
+        pool_address,
+        transaction_hash,
+        tx,
+        tier,
+        form,
+        spot_price_wei::text AS spot_price_wei,
+        amount_wei::text AS amount_wei,
+        nft_count
+      FROM pool_events
+    `,
+  ]);
+  const existingEvents = new Map<string, string>();
+  for (const r of existingRows) {
+    const key = `${String(r.pool_address).toLowerCase()}|${String(r.transaction_hash).toLowerCase()}|${Number(r.tx)}`;
+    const sig = `${Number(r.tier)}|${String(r.form)}|${String(r.spot_price_wei)}|${r.amount_wei === null ? '' : String(r.amount_wei)}|${r.nft_count === null ? '' : Number(r.nft_count)}`;
+    existingEvents.set(key, sig);
+  }
+
   const pairsObj = (
     raw && typeof raw === 'object' && 'pairs' in raw && raw.pairs && typeof raw.pairs === 'object'
       ? raw.pairs
@@ -239,10 +350,17 @@ async function syncPoolEvents(): Promise<{ upserted: number; activePools: number
     if (!pool || !Array.isArray(events)) continue;
 
     for (const ev of events) {
+      const txHash = ev.transactionHash ? ev.transactionHash.toLowerCase() : 'seed';
+      const amountWei = ev.amount ?? null;
+      const nftCount = ev.nftCount ?? null;
+      const key = `${pool.address}|${txHash}|${ev.tx}`;
+      const sig = `${pool.tier}|${pool.form}|${ev.spotPrice}|${amountWei ?? ''}|${nftCount ?? ''}`;
+      if (existingEvents.get(key) === sig) continue;
+
       rows.push({
         poolAddress: pool.address,
         // Seed events have transactionHash: null; normalize to 'seed' for non-null PK
-        txHash: ev.transactionHash ? ev.transactionHash.toLowerCase() : 'seed',
+        txHash,
         tx: ev.tx,
         tier: pool.tier,
         form: pool.form,
@@ -251,8 +369,8 @@ async function syncPoolEvents(): Promise<{ upserted: number; activePools: number
         kind: ev.kind,
         spotPriceWei: ev.spotPrice,
         delta: ev.delta ?? null,
-        amountWei: ev.amount ?? null,
-        nftCount: ev.nftCount ?? null,
+        amountWei,
+        nftCount,
         protocolFeeWei: ev.protocolFee ?? null,
         feeWei: ev.fee ?? null,
       });
@@ -310,13 +428,46 @@ async function syncBeastsAndStatuses() {
     fetchAllBeastPages({ sort: 'minted_at_block', order: 'desc' }),
     fetchAllBeastPages({ owner: CONTRACTS.dungeon }),
     fetchAllBeastPages({ owner: CONTRACTS.buybackVault }),
-    sql`SELECT token_id, status FROM beasts`,
+    sql`
+      SELECT
+        token_id,
+        level,
+        health,
+        power,
+        projected_rank,
+        adventurers_killed,
+        visual_effects,
+        card_grade,
+        card_condition,
+        status
+      FROM beasts
+    `,
   ]);
 
   const stakedIds = new Set(stakedBeasts.map((b) => String(b.tokenId)));
   const vaultIds = new Set(vaultBeasts.map((b) => String(b.tokenId)));
-  const existingStatus = new Map<string, string>(
-    existingRows.map((r) => [String(r.token_id), String(r.status)]),
+  const existingBeasts = new Map<
+    string,
+    {
+      status: string;
+      sig: string;
+    }
+  >(
+    existingRows.map((r) => {
+      const status = String(r.status);
+      const sig = [
+        Number(r.level),
+        Number(r.health),
+        Number(r.power),
+        r.projected_rank === null ? '' : Number(r.projected_rank),
+        Number(r.adventurers_killed),
+        Number(r.visual_effects),
+        r.card_grade === null ? '' : Number(r.card_grade),
+        stableJson(r.card_condition) ?? '',
+        status,
+      ].join('|');
+      return [String(r.token_id), { status, sig }];
+    }),
   );
 
   // Deduplicate by tokenId in case pagination shifts while mints happen mid-sync
@@ -344,7 +495,7 @@ async function syncBeastsAndStatuses() {
       adventurersKilled: b.adventurersKilled ?? 0,
       visualEffects,
       cardGrade: b.cardGrade ?? null,
-      cardConditionText: b.cardCondition ? JSON.stringify(b.cardCondition) : null,
+      cardConditionText: stableJson(b.cardCondition),
       mintedAtBlock: b.mintedAtBlock,
       mintedAtMinute: b.mintedAtMinute,
       status,
@@ -394,18 +545,36 @@ async function syncBeastsAndStatuses() {
   }
 
   const statusChanges: Array<{ tokenId: string; oldStatus: string; newStatus: string }> = [];
+  const toUpsert: typeof normalized = [];
+
   for (const b of normalized) {
-    const prev = existingStatus.get(b.tokenId);
-    if (prev && prev !== b.status) {
+    const prev = existingBeasts.get(b.tokenId);
+    if (prev && prev.status !== b.status) {
       statusChanges.push({
         tokenId: b.tokenId,
-        oldStatus: prev,
+        oldStatus: prev.status,
         newStatus: b.status,
       });
     }
+
+    const sig = [
+      b.level,
+      b.health,
+      b.power,
+      b.projectedRank ?? '',
+      b.adventurersKilled,
+      b.visualEffects,
+      b.cardGrade ?? '',
+      b.cardConditionText ?? '',
+      b.status,
+    ].join('|');
+
+    if (!prev || prev.sig !== sig) {
+      toUpsert.push(b);
+    }
   }
 
-  for (const batch of chunk(normalized, BATCH_SIZE)) {
+  for (const batch of chunk(toUpsert, BATCH_SIZE)) {
     await sql.query(
       `
       INSERT INTO beasts (
@@ -483,22 +652,80 @@ async function syncBeastsAndStatuses() {
 
   return {
     beastsSynced: normalized.length,
+    beastsUpserted: toUpsert.length,
     stakedCount: stakedIds.size,
     vaultCount: vaultIds.size,
     statusChanges: statusChanges.length,
   };
 }
 
-export async function runFullSync(): Promise<SyncSummary> {
+export async function claimSyncRun(): Promise<ClaimSyncRunResult> {
+  const sql = getDb();
+
+  const [, , activeRows, insertedRows] = await sql.transaction((txn) => [
+    txn`SELECT pg_advisory_xact_lock(${SYNC_LOCK_KEY})`,
+    txn`
+      UPDATE sync_runs
+      SET
+        finished_at = NOW(),
+        status = 'error',
+        error_message = 'Marked stale: previous sync did not finish within 6 minutes'
+      WHERE status = 'running'
+        AND started_at < NOW() - INTERVAL '6 minutes'
+    `,
+    txn`
+      SELECT id, started_at
+      FROM sync_runs
+      WHERE status = 'running'
+      ORDER BY started_at DESC
+      LIMIT 1
+    `,
+    txn`
+      INSERT INTO sync_runs (status)
+      SELECT 'running'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM sync_runs WHERE status = 'running'
+      )
+      RETURNING id
+    `,
+  ]);
+
+  if (insertedRows.length > 0) {
+    return { claimed: true, runId: Number(insertedRows[0].id) };
+  }
+
+  const active = activeRows[0];
+  return {
+    claimed: false,
+    activeRunId: active ? Number(active.id) : -1,
+    startedAt: active?.started_at ? String(active.started_at) : new Date().toISOString(),
+  };
+}
+
+export async function runFullSync(options?: { runId?: number }): Promise<SyncSummary> {
   const startedAt = Date.now();
   const sql = getDb();
 
-  const [runRow] = await sql`
-    INSERT INTO sync_runs (status)
-    VALUES ('running')
-    RETURNING id
-  `;
-  const runId = Number(runRow.id);
+  let runId = options?.runId;
+  if (runId === undefined) {
+    const claim = await claimSyncRun();
+    if (!claim.claimed) {
+      return {
+        runId: claim.activeRunId,
+        skipped: true,
+        durationMs: Date.now() - startedAt,
+        snapshotCaptured: false,
+        beastsSynced: 0,
+        beastsUpserted: 0,
+        stakedCount: 0,
+        vaultCount: 0,
+        statusChanges: 0,
+        poolEventsUpserted: 0,
+        activePools: 0,
+      };
+    }
+    runId = claim.runId;
+  }
 
   try {
     // Capture perishable snapshot first, then sync pools & beasts
@@ -524,6 +751,7 @@ export async function runFullSync(): Promise<SyncSummary> {
       durationMs: Date.now() - startedAt,
       snapshotCaptured: true,
       beastsSynced: beastStats.beastsSynced,
+      beastsUpserted: beastStats.beastsUpserted,
       stakedCount: beastStats.stakedCount,
       vaultCount: beastStats.vaultCount,
       statusChanges: beastStats.statusChanges,
